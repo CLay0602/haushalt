@@ -121,6 +121,8 @@ input[type=search]{border-radius:20px;box-shadow:0 3px 0 var(--line)}
 .pit{display:flex;gap:10px;align-items:flex-start;padding:6px 0;border-top:1.5px dashed var(--line)}
 .pday+.pit{border-top:0}
 .pit .dot{width:11px;height:11px;border-radius:50%;background:var(--rc);margin-top:6px;flex:none}
+.exbtn{display:flex;align-items:center;gap:8px;width:100%;margin-top:10px;padding:10px 12px;border:2px dashed var(--line);border-radius:14px;background:#fffaf5;color:var(--mute);font-family:inherit;font-size:.85rem;font-weight:800;text-align:left;cursor:pointer}
+.exbtn span{color:var(--rc,var(--acc));font-size:1rem}
 .x{background:none;border:0;font-size:1.2rem;color:var(--mute);cursor:pointer}
 </style>
 </head>
@@ -180,6 +182,7 @@ function migrate(){
   S.rooms=S.rooms||[];S.tasks=S.tasks||[];S.plans=S.plans||{};S.vacations=S.vacations||[];S.groups=S.groups||{};
   S.settings=Object.assign({dailyMinutes:30,workdays:[0,1,2,3,4],view:'rooms',hintSeen:false},S.settings||{});
   S.tasks.forEach(t=>{if(!t.nextDue)t.nextDue=key(today());if(!t.minutes)t.minutes=10;if(!t.intervalDays)t.intervalDays=30});
+  Object.values(S.plans).forEach(p=>(p.items||[]).forEach(i=>{if(!i.id)i.id=uid()}));
   // alte Wochenpläne aufräumen (älter als 10 Wochen)
   const limit=key(addDays(monday(today()),-70));
   Object.keys(S.plans).forEach(k=>{if(k<limit)delete S.plans[k]});
@@ -247,8 +250,20 @@ function buildPlan(wk,keepDone){
   items.forEach(it=>{const t=taskById(it.taskId);
     if(load[it.day]!==undefined){load[it.day]+=t.minutes;if(t.group)gDay[it.day][t.group]=(gDay[it.day][t.group]||0)+1}
     if(t.group)gWeek[t.group]=(gWeek[t.group]||0)+1});
+  // Häufige Aufgaben (z. B. täglich) zuerst: jedes Vorkommen in der Woche wird eingeplant
+  const usedDay=new Set(items.map(i=>i.taskId+'_'+i.day));
+  const firstDay=addDays(mon,days[0]);
+  S.tasks.filter(t=>!t.paused&&roomById(t.roomId)&&t.intervalDays<7).sort(byName).forEach(t=>{
+    let cur=parse(t.nextDue);if(cur<firstDay)cur=firstDay;
+    while(cur<=end){
+      const di=Math.round((cur-mon)/864e5);
+      if(!days.includes(di)){cur=addDays(cur,1);continue}
+      if(!usedDay.has(t.id+'_'+di)){items.push({id:uid(),taskId:t.id,day:di,done:false,rec:true});load[di]+=t.minutes}
+      cur=addDays(cur,t.intervalDays);
+    }
+  });
   const used=new Set(items.map(i=>i.taskId));
-  const cands=S.tasks.filter(t=>!used.has(t.id)&&!t.paused&&roomById(t.roomId)).filter(t=>{
+  const cands=S.tasks.filter(t=>!used.has(t.id)&&!t.paused&&roomById(t.roomId)&&t.intervalDays>=7).filter(t=>{
     const nd=parse(t.nextDue);return nd<=end||(nd<=look&&t.intervalDays>=14)})
     .sort((a,b)=>a.nextDue.localeCompare(b.nextDue)||byName(a,b));
   const capWeek=cap*days.length;
@@ -265,7 +280,7 @@ function buildPlan(wk,keepDone){
       if(best===null||load[d]<load[best])best=d;
     }
     if(best===null)continue; // passt nicht mehr → nächste Woche
-    items.push({taskId:t.id,day:best,done:false});
+    items.push({id:uid(),taskId:t.id,day:best,done:false});
     load[best]+=t.minutes;
     if(g){gDay[best][g]=(gDay[best][g]||0)+1;gWeek[g]=(gWeek[g]||0)+1}
   }
@@ -274,19 +289,23 @@ function buildPlan(wk,keepDone){
 function replanCurrent(){buildPlan(curWeek(),true);save()}
 function replan(){replanCurrent();render();toast('Woche neu geplant')}
 
-function toggle(taskId){
-  const wk=curWeek(),p=S.plans[wk],it=p.items.find(i=>i.taskId===taskId),t=taskById(taskId);
+function toggle(itemId){
+  const wk=curWeek(),p=S.plans[wk],it=p.items.find(i=>i.id===itemId),t=it&&taskById(it.taskId);
   if(!it||!t)return;
   if(!it.done){
     it.done=true;it.prevNext=t.nextDue;it.prevLast=t.lastDone;
-    t.lastDone=key(today());t.nextDue=key(addDays(today(),t.intervalDays));
+    t.lastDone=key(today());
+    const planned=addDays(parse(wk),it.day),base=planned>today()?planned:today();
+    t.nextDue=key(addDays(it.rec?base:today(),t.intervalDays));
     save();
     const valid=p.items.filter(i=>taskById(i.taskId));
     const roomItems=valid.filter(i=>taskById(i.taskId).roomId===t.roomId);
     if(valid.every(i=>i.done))celebrate('🎉','Woche geschafft! Super gemacht!');
     else if(roomItems.every(i=>i.done)){const r=roomById(t.roomId);celebrate('😊',`${r.name} ist für diese Woche fertig!`)}
   }else{
-    it.done=false;t.nextDue=it.prevNext||t.nextDue;t.lastDone=it.prevLast??null;
+    it.done=false;
+    const others=p.items.some(x=>x!==it&&x.taskId===t.id&&x.done);
+    if(!others){t.nextDue=it.prevNext||t.nextDue;t.lastDone=it.prevLast??null}
     delete it.prevNext;delete it.prevLast;
     if(it.extra)p.items.splice(p.items.indexOf(it),1);
     save();
@@ -305,9 +324,9 @@ function render(){
 }
 function taskRow(it,mode,mon){
   const t=taskById(it.taskId),r=roomById(t.roomId);
-  const late=!it.done&&parse(t.nextDue)<mon;
+  const late=!it.done&&!it.rec&&parse(t.nextDue)<mon;
   const where=mode==='rooms'?DAYN[it.day]:(r?r.emoji+' '+esc(r.name):'');
-  return `<label class="task ${it.done?'done':''}"><input type="checkbox" ${it.done?'checked':''} onchange="toggle('${t.id}')">
+  return `<label class="task ${it.done?'done':''}"><input type="checkbox" ${it.done?'checked':''} onchange="toggle('${it.id}')">
   <span class="tx"><span class="nm">${esc(t.name)}</span><span class="meta">${where} · ${t.minutes} Min${late?' · <span class="late">liegengeblieben</span>':''}${it.extra?' · <span class="tag">extra ⭐</span>':''}</span></span></label>`;
 }
 function openRoom(id){UI.tab='rooms';UI.room=id;UI.q='';UI.preview=false;render();window.scrollTo(0,0)}
@@ -326,7 +345,7 @@ function extraRow(t,d,mon){
 }
 function doExtra(id,d){
   const p=S.plans[curWeek()],t=taskById(id);if(!t||!p)return;
-  p.items.push({taskId:id,day:d,done:true,extra:true,prevNext:t.nextDue,prevLast:t.lastDone});
+  p.items.push({id:uid(),taskId:id,day:d,done:true,extra:true,prevNext:t.nextDue,prevLast:t.lastDone});
   t.lastDone=key(today());t.nextDue=key(addDays(today(),t.intervalDays));
   save();render();toast('Zusätzlich erledigt ⭐');
 }
@@ -368,7 +387,9 @@ function renderWeek(){
           if(!its.length&&!exd.length)continue;
           const all=its.length&&its.every(i=>i.done),n=its.filter(i=>i.done).length,mins=its.reduce((a,i)=>a+taskById(i.taskId).minutes,0);
           h+=`<div class="card room" style="--rc:${DAYC[d]}"><h2><span class="bub">${DAYN[d]}</span>${DAYL[d]} <span class="meta" style="font-weight:400">${fmt(key(addDays(mon,d)))} · ${mins} Min</span>${all?'<span class="smile">😊</span>':its.length?`<span class="cnt">${n}/${its.length}</span>`:''}</h2>${its.map(i=>taskRow(i,'days',mon)).join('')}`;
-          if(exd.length)h+=`<div class="sep">auch fällig · passt nicht mehr ins Zeitfenster</div><p class="meta" style="margin:0 0 4px">Wenn du Zeit hast, mach sie zusätzlich und hake sie ab – sonst kommen sie nächste Woche dran.</p>${exd.map(e=>extraRow(e.t,d,mon)).join('')}`;
+          if(exd.length){const op=UI.openEx&&UI.openEx[d];
+            h+=`<button class="exbtn" onclick="UI.openEx=UI.openEx||{};UI.openEx[${d}]=!UI.openEx[${d}];render()"><span>${op?'▾':'▸'}</span> Auch fällig (${exd.length}) · passt nicht mehr ins Zeitfenster</button>`;
+            if(op)h+=`<p class="meta" style="margin:2px 0 4px">Wenn du Zeit hast, mach sie zusätzlich und hake sie ab – sonst kommen sie nächste Woche dran.</p>${exd.map(e=>extraRow(e.t,d,mon)).join('')}`;}
           h+=`</div>`;
         }
       }
@@ -461,8 +482,10 @@ function qdBtn(t){
 }
 function doneNow(id){
   const t=taskById(id);if(!t)return;
-  const p=S.plans[curWeek()];const it=p&&p.items.find(i=>i.taskId===id);
-  if(it&&!it.done){closeModal();toggle(id);toast('Erledigt ✓');return}
+  const p=S.plans[curWeek()],tIdx=Math.round((today()-parse(curWeek()))/864e5);
+  const open=p?p.items.filter(i=>i.taskId===id&&!i.done):[];
+  const it=open.find(i=>i.day===tIdx)||open[0];
+  if(it){closeModal();toggle(it.id);toast('Erledigt ✓');return}
   const prev={lastDone:t.lastDone,nextDue:t.nextDue};
   t.lastDone=key(today());t.nextDue=key(addDays(today(),t.intervalDays));
   save();closeModal();render();
