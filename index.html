@@ -106,6 +106,21 @@ input[type=search]{border-radius:20px;box-shadow:0 3px 0 var(--line)}
 .qd{flex:none;width:38px;height:38px;border-radius:50%;border:2.5px solid var(--rc,var(--acc));background:#fff;color:var(--rc,var(--acc));font-size:1.1rem;font-weight:900;font-family:inherit;cursor:pointer;display:grid;place-content:center;transition:transform .15s}
 .qd:active{transform:scale(.85)}
 .qd.ok{background:var(--rc,var(--acc));color:#fff;animation:pop .4s}
+.card h2.tap{cursor:pointer}
+.card h2 .chev{margin-left:2px}
+.card h2 .smile+.chev,.card h2 .cnt+.chev{margin-left:4px}
+.sep{display:flex;align-items:center;gap:8px;margin:12px 0 4px;color:var(--mute);font-size:.78rem;font-weight:800;text-transform:uppercase;letter-spacing:.03em}
+.sep::before,.sep::after{content:"";flex:1;border-top:2px dashed var(--line)}
+.task.extra input{border-style:dashed;opacity:.8}
+.task.extra .nm{color:var(--mute)}
+.pv summary{list-style:none;display:flex;align-items:center;gap:12px;cursor:pointer}
+.pv summary::-webkit-details-marker{display:none}
+.pv .cnt{margin-left:auto;font-size:.8rem;font-weight:800;color:var(--acc-d);background:var(--acc2);padding:3px 10px;border-radius:20px;white-space:nowrap}
+.pv[open] summary{margin-bottom:4px}
+.pday{font-weight:900;font-size:.85rem;margin:12px 0 2px;color:var(--acc-d)}
+.pit{display:flex;gap:10px;align-items:flex-start;padding:6px 0;border-top:1.5px dashed var(--line)}
+.pday+.pit{border-top:0}
+.pit .dot{width:11px;height:11px;border-radius:50%;background:var(--rc);margin-top:6px;flex:none}
 .x{background:none;border:0;font-size:1.2rem;color:var(--mute);cursor:pointer}
 </style>
 </head>
@@ -272,17 +287,19 @@ function toggle(taskId){
     else if(roomItems.every(i=>i.done)){const r=roomById(t.roomId);celebrate('😊',`${r.name} ist für diese Woche fertig!`)}
   }else{
     it.done=false;t.nextDue=it.prevNext||t.nextDue;t.lastDone=it.prevLast??null;
-    delete it.prevNext;delete it.prevLast;save();
+    delete it.prevNext;delete it.prevLast;
+    if(it.extra)p.items.splice(p.items.indexOf(it),1);
+    save();
   }
   render();
 }
 
 /* ===== Anzeige ===== */
 function setTitle(a,b){document.getElementById('title').textContent=a;document.getElementById('sub').textContent=b||''}
-function go(tab){UI.tab=tab;UI.room=null;UI.q='';render();window.scrollTo(0,0)}
+function go(tab){UI.tab=tab;UI.room=null;UI.q='';UI.preview=false;render();window.scrollTo(0,0)}
 function render(){
   ['week','rooms','set'].forEach(t=>document.getElementById('t-'+t).classList.toggle('on',UI.tab===t));
-  if(UI.tab==='week')renderWeek();
+  if(UI.tab==='week')UI.preview?renderPreview():renderWeek();
   else if(UI.tab==='rooms')UI.room?renderRoom():renderRooms();
   else renderSettings();
 }
@@ -291,7 +308,27 @@ function taskRow(it,mode,mon){
   const late=!it.done&&parse(t.nextDue)<mon;
   const where=mode==='rooms'?DAYN[it.day]:(r?r.emoji+' '+esc(r.name):'');
   return `<label class="task ${it.done?'done':''}"><input type="checkbox" ${it.done?'checked':''} onchange="toggle('${t.id}')">
-  <span class="tx"><span class="nm">${esc(t.name)}</span><span class="meta">${where} · ${t.minutes} Min${late?' · <span class="late">liegengeblieben</span>':''}</span></span></label>`;
+  <span class="tx"><span class="nm">${esc(t.name)}</span><span class="meta">${where} · ${t.minutes} Min${late?' · <span class="late">liegengeblieben</span>':''}${it.extra?' · <span class="tag">extra ⭐</span>':''}</span></span></label>`;
+}
+function openRoom(id){UI.tab='rooms';UI.room=id;UI.q='';UI.preview=false;render();window.scrollTo(0,0)}
+/* Aufgaben, die diese Woche fällig wären, aber nicht mehr ins Zeitfenster passen */
+function extrasFor(wk){
+  const p=S.plans[wk],mon=parse(wk),end=addDays(mon,6);
+  const inPlan=new Set(p.items.map(i=>i.taskId));
+  const tIdx=Math.min(6,Math.max(0,Math.round((today()-mon)/864e5)));
+  return S.tasks.filter(t=>!t.paused&&roomById(t.roomId)&&!inPlan.has(t.id)&&parse(t.nextDue)<=end)
+    .map(t=>{let d=Math.round((parse(t.nextDue)-mon)/864e5);if(d<tIdx)d=tIdx;return{t,day:d}});
+}
+function extraRow(t,d,mon){
+  const r=roomById(t.roomId),late=parse(t.nextDue)<mon;
+  return `<label class="task extra"><input type="checkbox" onchange="doExtra('${t.id}',${d})">
+  <span class="tx"><span class="nm">${esc(t.name)}</span><span class="meta">${r.emoji} ${esc(r.name)} · ${t.minutes} Min · ${late?'<span class="late">liegengeblieben</span>':'fällig '+fmt(t.nextDue)}</span></span></label>`;
+}
+function doExtra(id,d){
+  const p=S.plans[curWeek()],t=taskById(id);if(!t||!p)return;
+  p.items.push({taskId:id,day:d,done:true,extra:true,prevNext:t.nextDue,prevLast:t.lastDone});
+  t.lastDone=key(today());t.nextDue=key(addDays(today(),t.intervalDays));
+  save();render();toast('Zusätzlich erledigt ⭐');
 }
 function renderWeek(){
   const wk=curWeek(),mon=parse(wk);
@@ -321,20 +358,63 @@ function renderWeek(){
           const its=items.filter(i=>taskById(i.taskId).roomId===r.id).sort(sortIt);
           if(!its.length)return;
           const all=its.every(i=>i.done),n=its.filter(i=>i.done).length;
-          h+=`<div class="card room" style="--rc:${col(r)}"><h2><span class="bub">${r.emoji}</span>${esc(r.name)}${all?'<span class="smile">😊</span>':`<span class="cnt">${n}/${its.length}</span>`}</h2>${its.map(i=>taskRow(i,'rooms',mon)).join('')}</div>`;
+          h+=`<div class="card room" style="--rc:${col(r)}"><h2 class="tap" onclick="openRoom('${r.id}')"><span class="bub">${r.emoji}</span>${esc(r.name)}${all?'<span class="smile">😊</span>':`<span class="cnt">${n}/${its.length}</span>`}<span class="chev">›</span></h2>${its.map(i=>taskRow(i,'rooms',mon)).join('')}</div>`;
         });
       }else{
+        const ex=extrasFor(wk);
         for(let d=0;d<7;d++){
           const its=items.filter(i=>i.day===d).sort((a,b)=>byName(taskById(a.taskId),taskById(b.taskId)));
-          if(!its.length)continue;
-          const all=its.every(i=>i.done),n=its.filter(i=>i.done).length,mins=its.reduce((a,i)=>a+taskById(i.taskId).minutes,0);
-          h+=`<div class="card room" style="--rc:${DAYC[d]}"><h2><span class="bub">${DAYN[d]}</span>${DAYL[d]} <span class="meta" style="font-weight:400">${fmt(key(addDays(mon,d)))} · ${mins} Min</span>${all?'<span class="smile">😊</span>':`<span class="cnt">${n}/${its.length}</span>`}</h2>${its.map(i=>taskRow(i,'days',mon)).join('')}</div>`;
+          const exd=ex.filter(e=>e.day===d).sort((a,b)=>byName(a.t,b.t));
+          if(!its.length&&!exd.length)continue;
+          const all=its.length&&its.every(i=>i.done),n=its.filter(i=>i.done).length,mins=its.reduce((a,i)=>a+taskById(i.taskId).minutes,0);
+          h+=`<div class="card room" style="--rc:${DAYC[d]}"><h2><span class="bub">${DAYN[d]}</span>${DAYL[d]} <span class="meta" style="font-weight:400">${fmt(key(addDays(mon,d)))} · ${mins} Min</span>${all?'<span class="smile">😊</span>':its.length?`<span class="cnt">${n}/${its.length}</span>`:''}</h2>${its.map(i=>taskRow(i,'days',mon)).join('')}`;
+          if(exd.length)h+=`<div class="sep">auch fällig · passt nicht mehr ins Zeitfenster</div><p class="meta" style="margin:0 0 4px">Wenn du Zeit hast, mach sie zusätzlich und hake sie ab – sonst kommen sie nächste Woche dran.</p>${exd.map(e=>extraRow(e.t,d,mon)).join('')}`;
+          h+=`</div>`;
         }
       }
       h+=`<p class="meta" style="text-align:center">Die Tage sind nur Vorschläge – erledige die Aufgaben, wann es dir passt.</p>`;
     }
   }
+  h+=`<button class="btn" onclick="UI.preview=true;UI.pvN=4;render();window.scrollTo(0,0)">🔭 Vorschau auf die nächsten Wochen</button>`;
   h+=`<button class="btn ghost" onclick="replan()">Woche neu planen</button>`;
+  document.getElementById('app').innerHTML=h;
+}
+/* Vorschau: rechnet auf einer Kopie, ändert nichts an den echten Daten */
+function simulate(n){
+  const backup=S;S=JSON.parse(JSON.stringify(backup));const out=[];
+  try{
+    const wk0=curWeek();if(!S.plans[wk0])buildPlan(wk0,false);
+    const finish=(wk,its)=>its.forEach(i=>{if(i.done)return;const t=taskById(i.taskId);if(!t)return;
+      let d=addDays(parse(wk),i.day);if(d<today())d=today();t.lastDone=key(d);t.nextDue=key(addDays(d,t.intervalDays))});
+    finish(wk0,S.plans[wk0].items);
+    for(let w=1;w<=n;w++){
+      const wk=key(addDays(parse(wk0),7*w)),p=buildPlan(wk,false);
+      out.push({wk,vacation:p.vacation,items:p.items.map(i=>{const t=taskById(i.taskId),r=roomById(t.roomId);
+        return{name:t.name,min:t.minutes,day:i.day,emoji:r.emoji,room:r.name,col:col(r)}})});
+      finish(wk,p.items);
+    }
+  }finally{S=backup}
+  return out;
+}
+function renderPreview(){
+  const n=UI.pvN||4;
+  setTitle('Vorschau',`Die nächsten ${n} Wochen`);
+  let h=`<button class="link" onclick="UI.preview=false;render();window.scrollTo(0,0)">‹ Zurück zu dieser Woche</button>
+  <p class="meta" style="margin-top:0">So würde die App planen, wenn du diese Woche alles erledigst. Die Vorschau ändert nichts – Änderungen an Aufgaben oder Urlaub verschieben sie.</p>`;
+  simulate(n).forEach((w,ix)=>{
+    const mon=parse(w.wk),mins=w.items.reduce((a,i)=>a+i.min,0);
+    h+=`<details class="card pv"${ix===0?' open':''}><summary><span class="bub" style="--rc:${DAYC[ix%7]};font-weight:900;font-size:1rem">${isoWeek(mon)}</span><span class="tx"><b>KW ${isoWeek(mon)}</b><span class="meta">${fmt(w.wk)} – ${fmt(key(addDays(mon,6)))}</span></span><span class="cnt">${w.vacation?'🏖️ Urlaub':`${w.items.length} Aufg. · ${mins} Min`}</span></summary>`;
+    if(!w.vacation){
+      if(!w.items.length)h+='<p class="meta">Nichts fällig ✨</p>';
+      for(let d=0;d<7;d++){
+        const its=w.items.filter(i=>i.day===d).sort((a,b)=>a.name.localeCompare(b.name,'de',{numeric:true}));
+        if(!its.length)continue;
+        h+=`<div class="pday">${DAYL[d]} ${fmt(key(addDays(mon,d)))}</div>`+its.map(i=>`<div class="pit" style="--rc:${i.col}"><span class="dot"></span><span class="tx"><span>${esc(i.name)}</span><span class="meta">${i.emoji} ${esc(i.room)} · ${i.min} Min</span></span></div>`).join('');
+      }
+    }
+    h+='</details>';
+  });
+  if(n<12)h+=`<button class="btn ghost" onclick="UI.pvN=${n+4};render()">Noch 4 Wochen weiter</button>`;
   document.getElementById('app').innerHTML=h;
 }
 
