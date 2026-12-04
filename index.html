@@ -125,6 +125,7 @@ input[type=search]{border-radius:20px;box-shadow:0 3px 0 var(--line)}
 .exbtn span{color:var(--rc,var(--acc));font-size:1rem}
 .ok{color:#2e9e6a;font-weight:800}
 .meta .acc{font-weight:800}
+.hcode{font-size:1.15rem;font-weight:900;letter-spacing:.02em;background:var(--acc2);color:var(--acc-d);border-radius:14px;padding:12px 14px;text-align:center;word-break:break-all;user-select:all}
 .x{background:none;border:0;font-size:1.2rem;color:var(--mute);cursor:pointer}
 </style>
 </head>
@@ -189,7 +190,158 @@ function migrate(){
   const limit=key(addDays(monday(today()),-70));
   Object.keys(S.plans).forEach(k=>{if(k<limit)delete S.plans[k]});
 }
-function save(){try{localStorage.setItem(STORE,JSON.stringify(S))}catch(e){toast('Speichern hat nicht geklappt')}}
+function saveLocal(){try{localStorage.setItem(STORE,JSON.stringify(S))}catch(e){toast('Speichern hat nicht geklappt')}}
+function save(){stamp();saveLocal();scheduleSync()}
+
+/* ===== Änderungen mit Zeitstempel versehen (für das Zusammenführen zwischen Geräten) ===== */
+let SNAP=null;
+const noU=x=>{const c={...x};delete c.u;return JSON.stringify(c)};
+const sharedStr=()=>JSON.stringify({g:S.groups,m:S.settings.dailyMinutes,w:S.settings.workdays});
+function snapshot(){
+  const s={};
+  ['rooms','tasks','vacations'].forEach(k=>S[k].forEach(x=>{s[k[0]+':'+x.id]=noU(x)}));
+  Object.entries(S.plans).forEach(([w,p])=>{s['P:'+w]=JSON.stringify({v:!!p.vacation,i:p.items.map(noU)});p.items.forEach(i=>{s['i:'+w+'|'+i.id]=noU(i)})});
+  s.shared=sharedStr();return s;
+}
+function takeSnap(){SNAP=snapshot()}
+function stamp(){
+  const now=Date.now();S.deleted=S.deleted||{};
+  if(!SNAP){takeSnap();return}
+  const cur=snapshot();
+  ['rooms','tasks','vacations'].forEach(k=>S[k].forEach(x=>{const id=k[0]+':'+x.id;if(SNAP[id]!==cur[id]||!x.u)x.u=now}));
+  Object.entries(S.plans).forEach(([w,p])=>{
+    if(SNAP['P:'+w]!==cur['P:'+w]||!p.u)p.u=now;
+    p.items.forEach(i=>{const id='i:'+w+'|'+i.id;if(SNAP[id]!==cur[id]||!i.u)i.u=now});
+  });
+  Object.keys(SNAP).forEach(id=>{
+    if(id in cur)return;
+    const t=id[0];
+    if('rtv'.includes(t)&&id[1]===':')S.deleted[id.slice(2)]=now;
+    else if(t==='i'){const w=id.slice(2).split('|')[0];if(S.plans[w])S.deleted[id.slice(2)]=now}
+  });
+  if(SNAP.shared!==cur.shared)S.sharedU=now;
+  SNAP=cur;
+}
+
+/* ===== Zwei Stände zusammenführen: Neueres gewinnt, Abgehaktes geht nicht verloren ===== */
+function mergeState(L,R){
+  const del={...(R.deleted||{})};
+  Object.entries(L.deleted||{}).forEach(([k,v])=>{if(!del[k]||del[k]<v)del[k]=v});
+  const list=(a,b)=>{const m=new Map();[...(a||[]),...(b||[])].forEach(x=>{const o=m.get(x.id);if(!o||(x.u||0)>(o.u||0))m.set(x.id,x)});
+    return[...m.values()].filter(x=>!(del[x.id]>=(x.u||0)))};
+  const out={...L,rooms:list(L.rooms,R.rooms),tasks:list(L.tasks,R.tasks),vacations:list(L.vacations,R.vacations),deleted:del,plans:{}};
+  if((R.sharedU||0)>(L.sharedU||0)){out.groups=R.groups||{};out.settings={...L.settings,dailyMinutes:R.settings.dailyMinutes,workdays:R.settings.workdays};out.sharedU=R.sharedU}
+  new Set([...Object.keys(L.plans||{}),...Object.keys(R.plans||{})]).forEach(w=>{
+    const a=(L.plans||{})[w],b=(R.plans||{})[w];
+    if(!a||!b){out.plans[w]=JSON.parse(JSON.stringify(a||b));return}
+    const[base,other]=(a.u||0)>=(b.u||0)?[a,b]:[b,a];
+    const items=base.items.filter(x=>!(del[w+'|'+x.id]>=(x.u||0))).map(x=>({...x}));
+    other.items.forEach(o=>{if(del[w+'|'+o.id]>=(o.u||0))return;const i=items.findIndex(x=>x.id===o.id);
+      if(i>=0){if((o.u||0)>(items[i].u||0))items[i]={...o}}else if(o.done)items.push({...o})});
+    out.plans[w]={...base,items,u:Math.max(a.u||0,b.u||0)};
+  });
+  return out;
+}
+
+/* ===== Synchronisation über Cloudflare (Haushaltscode) ===== */
+const SYNC_KEY='haushalt-sync';
+const SY={code:null,rev:0,last:null,err:null,busy:false};
+function loadSync(){try{Object.assign(SY,JSON.parse(localStorage.getItem(SYNC_KEY)||'{}'))}catch(e){}}
+function saveSync(){try{localStorage.setItem(SYNC_KEY,JSON.stringify({code:SY.code,rev:SY.rev,last:SY.last}))}catch(e){}}
+function shared(){const c=JSON.parse(JSON.stringify(S));delete c.settings.view;delete c.settings.hintSeen;return c}
+function canon(x){
+  if(Array.isArray(x)){const a=x.map(canon);return a.length&&a.every(e=>e&&e.id!=null)?a.sort((p,q)=>String(p.id).localeCompare(String(q.id))):a}
+  if(x&&typeof x==='object'){const o={};Object.keys(x).sort().forEach(k=>{o[k]=canon(x[k])});return o}
+  return x;
+}
+const same=(a,b)=>JSON.stringify(canon(a))===JSON.stringify(canon(b));
+async function api(method,body,code){
+  const url='/api/sync'+(method==='GET'?'?code='+encodeURIComponent(code):'');
+  const r=await fetch(url,{method,headers:{'content-type':'application/json'},body:body?JSON.stringify(body):undefined,cache:'no-store'});
+  let j={};try{j=await r.json()}catch(e){}
+  return{status:r.status,j};
+}
+let syncTimer=null;
+function scheduleSync(){if(!SY.code)return;clearTimeout(syncTimer);syncTimer=setTimeout(syncNow,1500)}
+async function syncNow(manual){
+  if(!SY.code)return;if(SY.busy){scheduleSync();return}
+  SY.busy=true;let changed=false;
+  try{
+    for(let n=0;n<4;n++){
+      const g=await api('GET',null,SY.code);
+      if(g.status===404){SY.err='Haushaltscode nicht gefunden.';break}
+      if(g.status===500&&g.j.error==='nokv'){SY.err='Der Online-Speicher ist bei Cloudflare noch nicht verbunden.';break}
+      if(g.status!==200)throw 0;
+      stamp();
+      const before=shared();
+      const view=S.settings.view,hint=S.settings.hintSeen;
+      S=mergeState(S,g.j.data);S.settings.view=view;S.settings.hintSeen=hint;
+      migrate();takeSnap();saveLocal();
+      const mine=shared();
+      if(!same(before,mine))changed=true;
+      if(same(mine,g.j.data)){SY.rev=g.j.rev;SY.err=null;SY.last=Date.now();break}
+      const p=await api('PUT',{code:SY.code,data:mine,rev:g.j.rev});
+      if(p.status===409)continue;
+      if(p.status!==200)throw 0;
+      SY.rev=p.j.rev;SY.err=null;SY.last=Date.now();break;
+    }
+  }catch(e){SY.err='Gerade keine Verbindung – wird automatisch nachgeholt.'}
+  finally{SY.busy=false;saveSync()}
+  if(changed||manual||UI.tab==='set')render();
+  if(manual)toast(SY.err?SY.err:'Abgeglichen ✓');
+}
+const WORDS=['sonne','mond','stern','wolke','regen','blume','tulpe','rose','birke','eiche','apfel','birne','kirsche','pflaume','katze','hund','maus','igel','fuchs','eule','amsel','meise','biene','hummel','welle','insel','berg','fluss','wald','wiese','feld','garten','tasse','kanne','teller','gabel','kerze','lampe','buch','stift','pinsel','farbe','anker','boot','segel','brunnen','tanne','moos','nebel','blitz','donner','koffer','schal','muetze','socke','knopf','perle','feder','kiesel','muschel','krone','harfe','geige','trommel'];
+function genCode(){const r=n=>{const a=new Uint32Array(1);crypto.getRandomValues(a);return a[0]%n};
+  return[WORDS[r(64)],WORDS[r(64)],WORDS[r(64)],String(1000+r(9000))].join('-')}
+async function createCode(){
+  try{
+    for(let n=0;n<3;n++){
+      stamp();const code=genCode();
+      const p=await api('PUT',{code,data:shared(),create:true});
+      if(p.status===409)continue;
+      if(p.status===500&&p.j.error==='nokv')return toast('Der Online-Speicher ist bei Cloudflare noch nicht verbunden.');
+      if(p.status!==200)throw 0;
+      Object.assign(SY,{code,rev:p.j.rev,last:Date.now(),err:null});saveSync();render();toast('Haushaltscode erstellt ✓');return;
+    }
+  }catch(e){toast('Keine Verbindung zum Server')}
+}
+async function joinCode(){
+  const code=(document.getElementById('jc').value||'').trim().toLowerCase().replace(/\s+/g,'-');
+  if(code.length<10)return toast('Bitte den vollständigen Code eingeben');
+  try{
+    const g=await api('GET',null,code);
+    if(g.status===404)return toast('Diesen Code gibt es nicht – bitte prüfen');
+    if(g.status===500&&g.j.error==='nokv')return toast('Der Online-Speicher ist bei Cloudflare noch nicht verbunden.');
+    if(g.status!==200)throw 0;
+    if(!confirm('Die Räume und Aufgaben auf diesem Gerät werden durch den gemeinsamen Haushalt ersetzt. Fortfahren?'))return;
+    const view=S.settings.view;
+    S=g.j.data;S.settings=S.settings||{};S.settings.view=view;S.settings.hintSeen=true;
+    migrate();takeSnap();saveLocal();
+    Object.assign(SY,{code,rev:g.j.rev,last:Date.now(),err:null});saveSync();go('week');toast('Verbunden ✓');
+  }catch(e){toast('Keine Verbindung zum Server')}
+}
+function leaveSync(){
+  if(!confirm('Verbindung trennen? Die Daten bleiben auf diesem Gerät, werden aber nicht mehr abgeglichen.'))return;
+  Object.assign(SY,{code:null,rev:0,last:null,err:null});saveSync();render();
+}
+function copyCode(){
+  const done=()=>toast('Code kopiert');
+  if(navigator.clipboard)navigator.clipboard.writeText(SY.code).then(done,()=>prompt('Code zum Kopieren:',SY.code));
+  else prompt('Code zum Kopieren:',SY.code);
+}
+function syncCard(){
+  if(!SY.code)return `<div class="card"><h3>👨‍👩‍👧 Gemeinsam nutzen</h3><p class="meta" style="margin-top:0">Mit einem Haushaltscode sehen und bearbeiten mehrere Geräte dieselben Räume und Aufgaben.</p>
+  <button class="btn small" onclick="createCode()">Neuen Haushaltscode erstellen</button>
+  <label class="f">Oder Code von einem anderen Gerät eingeben</label><input type="text" id="jc" placeholder="z. B. sonne-katze-tulpe-1234" autocapitalize="off" autocomplete="off" spellcheck="false">
+  <button class="btn small ghost" onclick="joinCode()">Verbinden</button>
+  <p class="meta">Beim Verbinden werden die Daten auf diesem Gerät durch den gemeinsamen Haushalt ersetzt.</p></div>`;
+  const t=SY.last?new Date(SY.last):null;
+  const st=SY.err?`<span class="late">${esc(SY.err)}</span>`:t?`<span class="ok">✓ abgeglichen um ${pad(t.getHours())}:${pad(t.getMinutes())} Uhr</span>`:'';
+  return `<div class="card"><h3>👨‍👩‍👧 Gemeinsam nutzen</h3><p class="meta" style="margin-top:0">Haushaltscode – auf anderen Geräten unter „Code eingeben“ eintragen:</p>
+  <div class="hcode">${esc(SY.code)}</div><p class="meta">${st}</p>
+  <div class="row"><button class="btn small" onclick="copyCode()">Code kopieren</button><button class="btn small ghost" onclick="syncNow(true)">Jetzt abgleichen</button></div>
+  <button class="btn small danger" onclick="leaveSync()">Verbindung trennen</button></div>`;
+}
 
 /* ===== Vorlage ===== */
 function mk(roomId,name,intervalDays,minutes,group,lastDone,offset){
@@ -260,7 +412,7 @@ function buildPlan(wk,keepDone){
     while(cur<=end){
       const di=Math.round((cur-mon)/864e5);
       if(!days.includes(di)){cur=addDays(cur,1);continue}
-      if(!usedDay.has(t.id+'_'+di)){items.push({id:uid(),taskId:t.id,day:di,done:false,rec:true});load[di]+=t.minutes}
+      if(!usedDay.has(t.id+'_'+di)){items.push({id:'r_'+t.id+'_'+di,taskId:t.id,day:di,done:false,rec:true});load[di]+=t.minutes}
       cur=addDays(cur,t.intervalDays);
     }
   });
@@ -282,7 +434,7 @@ function buildPlan(wk,keepDone){
       if(best===null||load[d]<load[best])best=d;
     }
     if(best===null)continue; // passt nicht mehr → nächste Woche
-    items.push({id:uid(),taskId:t.id,day:best,done:false});
+    items.push({id:'n_'+t.id,taskId:t.id,day:best,done:false});
     load[best]+=t.minutes;
     if(g){gDay[best][g]=(gDay[best][g]||0)+1;gWeek[g]=(gWeek[g]||0)+1}
   }
@@ -347,7 +499,7 @@ function extraRow(t,d,mon){
 }
 function doExtra(id,d){
   const p=S.plans[curWeek()],t=taskById(id);if(!t||!p)return;
-  p.items.push({id:uid(),taskId:id,day:d,done:true,extra:true,prevNext:t.nextDue,prevLast:t.lastDone});
+  p.items.push({id:'n_'+id,taskId:id,day:d,done:true,extra:true,prevNext:t.nextDue,prevLast:t.lastDone});
   t.lastDone=key(today());t.nextDue=key(addDays(today(),t.intervalDays));
   save();render();toast('Zusätzlich erledigt ⭐');
 }
@@ -567,7 +719,7 @@ function allGroups(){const g=new Set(Object.keys(S.groups));S.tasks.forEach(t=>t
 function renderSettings(){
   setTitle('Einstellungen','');
   const st=S.settings;
-  let h=`<div class="card"><h3>Zeit pro Arbeitstag</h3><div class="row" style="align-items:center"><input type="number" min="5" step="5" value="${st.dailyMinutes}" onchange="S.settings.dailyMinutes=Math.max(5,+this.value||30);replanCurrent();toast('Gespeichert')"><span>Minuten</span></div>
+  let h=syncCard()+`<div class="card"><h3>Zeit pro Arbeitstag</h3><div class="row" style="align-items:center"><input type="number" min="5" step="5" value="${st.dailyMinutes}" onchange="S.settings.dailyMinutes=Math.max(5,+this.value||30);replanCurrent();toast('Gespeichert')"><span>Minuten</span></div>
   <h3 style="margin-top:14px">Arbeitstage</h3><div class="chips">${DAYN.map((d,i)=>`<button class="chip ${st.workdays.includes(i)?'on':''}" onclick="toggleDay(${i})">${d}</button>`).join('')}</div>
   <p class="meta">Pro Woche stehen ca. ${st.dailyMinutes*st.workdays.length} Minuten zur Verfügung. Was nicht passt, rutscht in die nächste Woche.</p></div>`;
   h+=`<div class="card"><h3>Höchstens pro Tag / Woche</h3><p class="meta" style="margin-top:0">Gilt für Aufgaben mit derselben Gruppe. Leer = keine Grenze.</p><div class="grp head"><span>Gruppe</span><span>pro Tag</span><span>pro Woche</span></div>`;
@@ -691,9 +843,11 @@ function toast(m,action){const t=document.getElementById('toast');t.textContent=
   t.onclick=action?()=>{t.classList.add('hidden');t.onclick=null;action()}:null;t.style.cursor=action?'pointer':'';
   clearTimeout(toast.t);toast.t=setTimeout(()=>{t.classList.add('hidden');t.onclick=null},action?5000:1800)}
 // Neue Woche erkennen, wenn die App lange offen bleibt
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)render()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){render();syncNow()}});
+setInterval(()=>{if(!document.hidden)syncNow()},60000);
+window.addEventListener('online',()=>syncNow());
 
-load();save();render();
+loadSync();load();takeSnap();save();render();syncNow();
 </script>
 </body>
 </html>
