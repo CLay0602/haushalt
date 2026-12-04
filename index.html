@@ -123,6 +123,8 @@ input[type=search]{border-radius:20px;box-shadow:0 3px 0 var(--line)}
 .pit .dot{width:11px;height:11px;border-radius:50%;background:var(--rc);margin-top:6px;flex:none}
 .exbtn{display:flex;align-items:center;gap:8px;width:100%;margin-top:10px;padding:10px 12px;border:2px dashed var(--line);border-radius:14px;background:#fffaf5;color:var(--mute);font-family:inherit;font-size:.85rem;font-weight:800;text-align:left;cursor:pointer}
 .exbtn span{color:var(--rc,var(--acc));font-size:1rem}
+.ok{color:#2e9e6a;font-weight:800}
+.meta .acc{font-weight:800}
 .x{background:none;border:0;font-size:1.2rem;color:var(--mute);cursor:pointer}
 </style>
 </head>
@@ -373,11 +375,17 @@ function renderWeek(){
       h+=`<div class="seg"><button class="${v==='rooms'?'on':''}" onclick="S.settings.view='rooms';save();render()">Nach Räumen</button><button class="${v==='days'?'on':''}" onclick="S.settings.view='days';save();render()">Nach Tagen</button></div>`;
       const sortIt=(a,b)=>a.day-b.day||byName(taskById(a.taskId),taskById(b.taskId));
       if(v==='rooms'){
+        const ex=extrasFor(wk);
         S.rooms.forEach(r=>{
           const its=items.filter(i=>taskById(i.taskId).roomId===r.id).sort(sortIt);
-          if(!its.length)return;
-          const all=its.every(i=>i.done),n=its.filter(i=>i.done).length;
-          h+=`<div class="card room" style="--rc:${col(r)}"><h2 class="tap" onclick="openRoom('${r.id}')"><span class="bub">${r.emoji}</span>${esc(r.name)}${all?'<span class="smile">😊</span>':`<span class="cnt">${n}/${its.length}</span>`}<span class="chev">›</span></h2>${its.map(i=>taskRow(i,'rooms',mon)).join('')}</div>`;
+          const exr=ex.filter(e=>e.t.roomId===r.id).sort((a,b)=>a.day-b.day||byName(a.t,b.t));
+          if(!its.length&&!exr.length)return;
+          const all=its.length&&its.every(i=>i.done),n=its.filter(i=>i.done).length;
+          h+=`<div class="card room" style="--rc:${col(r)}"><h2 class="tap" onclick="openRoom('${r.id}')"><span class="bub">${r.emoji}</span>${esc(r.name)}${all?'<span class="smile">😊</span>':its.length?`<span class="cnt">${n}/${its.length}</span>`:''}<span class="chev">›</span></h2>${its.map(i=>taskRow(i,'rooms',mon)).join('')}`;
+          if(exr.length){const op=UI.openExR&&UI.openExR[r.id];
+            h+=`<button class="exbtn" onclick="UI.openExR=UI.openExR||{};UI.openExR['${r.id}']=!UI.openExR['${r.id}'];render()"><span>${op?'▾':'▸'}</span> Auch fällig (${exr.length}) · passt nicht mehr ins Zeitfenster</button>`;
+            if(op)h+=`<p class="meta" style="margin:2px 0 4px">Wenn du Zeit hast, mach sie zusätzlich und hake sie ab – sonst kommen sie nächste Woche dran.</p>${exr.map(e=>extraRow(e.t,e.day,mon)).join('')}`;}
+          h+=`</div>`;
         });
       }else{
         const ex=extrasFor(wk);
@@ -442,12 +450,15 @@ function renderPreview(){
 function renderRooms(){
   setTitle('Räume',`${S.rooms.length} Räume · ${S.tasks.length} Aufgaben`);
   const p=S.plans[curWeek()];const items=p?p.items.filter(i=>taskById(i.taskId)):[];
+  const ex=p&&!p.vacation?extrasFor(curWeek()):[];
   let h=`<input type="search" id="q" placeholder="🔍 Aufgabe suchen, z. B. Fenster" value="${esc(UI.q||'')}" oninput="doSearch()" style="margin-bottom:12px"><div id="res"></div><div id="roomlist"><div class="card">`;
   if(!S.rooms.length)h+='<div class="empty">Noch keine Räume.</div>';
   S.rooms.forEach(r=>{
     const n=S.tasks.filter(t=>t.roomId===r.id).length;
     const its=items.filter(i=>taskById(i.taskId).roomId===r.id);
-    const st=its.length?(its.every(i=>i.done)?'😊 diese Woche fertig':`diese Woche: ${its.filter(i=>i.done).length}/${its.length}`):'diese Woche nichts dran';
+    const k=ex.filter(e=>e.t.roomId===r.id).length;
+    let st=its.length?(its.every(i=>i.done)?'<span class="ok">😊 diese Woche fertig</span>':`<span class="acc">diese Woche: ${its.filter(i=>i.done).length}/${its.length}</span>`):'<span class="ok">diese Woche nichts eingeplant</span>';
+    if(k)st+=` · +${k} weitere fällig`;
     const act=S.tasks.filter(t=>t.roomId===r.id&&!t.paused);
     const avg=act.length?act.reduce((a,t)=>a+fresh(t).p,0)/act.length:0;
     h+=`<div class="li" style="--rc:${col(r)}" onclick="UI.room='${r.id}';render();window.scrollTo(0,0)"><span class="bub">${r.emoji}</span><div class="tx"><div><b>${esc(r.name)}</b></div><div class="meta">${n} Aufgaben · ${st}</div>${act.length?`<div class="frow">${bar(avg)}<span class="meta">${avg<.34?'✨ frisch':avg<.67?'🙂 geht noch':'🧹 bald fällig'}</span></div>`:''}</div><span class="chev">›</span></div>`;
@@ -528,14 +539,22 @@ function renderRoom(){
   const r=roomById(UI.room);if(!r){UI.room=null;return renderRooms()}
   const ts=S.tasks.filter(t=>t.roomId===r.id).sort(byName);
   setTitle(r.emoji+' '+r.name,`${ts.length} Aufgaben`);
-  const p=S.plans[curWeek()];const inPlan=new Set(p?p.items.map(i=>i.taskId):[]);
+  const p=S.plans[curWeek()];const pItems=p?p.items:[];
+  const exIds=new Set((p&&!p.vacation?extrasFor(curWeek()):[]).map(e=>e.t.id));
   let h=`<button class="link" onclick="UI.room=null;render()">‹ Alle Räume</button><div class="card room" style="--rc:${col(r)}">`;
   if(!ts.length)h+='<div class="empty">Noch keine Aufgaben in diesem Raum.</div>';
   const act=ts.filter(t=>!t.paused);
   if(act.length){const avg=act.reduce((a,t)=>a+fresh(t).p,0)/act.length;
     h+=`<div class="li" style="cursor:default"><span class="bub">${r.emoji}</span><div class="tx"><b>So frisch ist der Raum</b><div class="frow">${bar(avg)}<span class="meta">${avg<.34?'✨ frisch':avg<.67?'🙂 geht noch':'🧹 bald fällig'}</span></div></div></div>`}
   ts.forEach(t=>{
-    const st=inPlan.has(t.id)&&!t.paused?' · <b class="acc">diese Woche dran</b>':'';
+    const its=pItems.filter(i=>i.taskId===t.id),dn=its.filter(i=>i.done).length;
+    let st='';
+    if(!t.paused){
+      if(its.length&&dn===its.length)st=` · <b class="ok">✓ diese Woche erledigt${its.some(i=>i.extra)?' ⭐':''}</b>`;
+      else if(its.length>1)st=` · <b class="acc">diese Woche ${dn}/${its.length}</b>`;
+      else if(its.length)st=' · <b class="acc">diese Woche eingeplant</b>';
+      else if(exIds.has(t.id))st=' · rutscht in nächste Woche';
+    }
     h+=`<div class="li" onclick="taskForm('${t.id}')"><div class="tx"><div class="nm">${esc(t.name)}</div><div class="meta">${ivText(t.intervalDays)} · ${t.minutes} Min${t.group?' · '+esc(t.group):''}${st}</div>${freshHtml(t)}</div>${qdBtn(t)}</div>`;
   });
   h+=`</div><div class="row"><button class="btn" onclick="taskForm(null,'${r.id}')">+ Aufgabe</button><button class="btn" onclick="seriesForm('${r.id}')">+ Mehrere</button></div>
