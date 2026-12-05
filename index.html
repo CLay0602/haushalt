@@ -127,6 +127,7 @@ input[type=search]{border-radius:20px;box-shadow:0 3px 0 var(--line)}
 .meta .acc{font-weight:800}
 .hcode{font-size:1.15rem;font-weight:900;letter-spacing:.02em;background:var(--acc2);color:var(--acc-d);border-radius:14px;padding:12px 14px;text-align:center;word-break:break-all;user-select:all}
 .seg3 button{padding:9px 4px;font-size:.85rem}
+input[type=time]{width:100%;padding:11px 14px;border:2px solid var(--line);border-radius:14px;font-size:1rem;background:#fff;color:var(--ink);font-family:inherit;font-weight:600}
 .x{background:none;border:0;font-size:1.2rem;color:var(--mute);cursor:pointer}
 </style>
 </head>
@@ -184,7 +185,7 @@ function fixedText(f){
   if(f.every===1)return d.length===1?'jeden '+names:'jede Woche '+names;
   return `alle ${f.every} Wochen ${d.length===1?WDL[d[0]]:names}`;
 }
-const taskIvText=t=>t.fixed?'📌 '+fixedText(t.fixed):ivText(t.intervalDays);
+const taskIvText=t=>t.fixed?'📌 '+fixedText(t.fixed)+(t.remind?' · 🔔 '+t.remind:''):ivText(t.intervalDays);
 function fixedHit(t,d){
   const f=t.fixed;
   if(f.mode==='d'){const n=Math.round((d-parse(f.anchor))/864e5);return n>=0&&n%f.every===0}
@@ -342,7 +343,63 @@ async function joinCode(){
 }
 function leaveSync(){
   if(!confirm('Verbindung trennen? Die Daten bleiben auf diesem Gerät, werden aber nicht mehr abgeglichen.'))return;
+  if(PU.id)disablePush(true);
   Object.assign(SY,{code:null,rev:0,last:null,err:null});saveSync();render();
+}
+
+/* ===== Erinnerungen per Push ===== */
+const PUSH_KEY='haushalt-push';
+let PU={id:null};
+try{PU=Object.assign(PU,JSON.parse(localStorage.getItem(PUSH_KEY)||'{}'))}catch(e){}
+const savePU=()=>{try{localStorage.setItem(PUSH_KEY,JSON.stringify(PU))}catch(e){}};
+const pushSupported=()=>'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+function b64uToBytes(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';return Uint8Array.from(atob(s),c=>c.charCodeAt(0))}
+async function pushApi(method,body,query){
+  const r=await fetch('/api/push'+(query||''),{method,headers:{'content-type':'application/json'},body:body?JSON.stringify(body):undefined,cache:'no-store'});
+  let j={};try{j=await r.json()}catch(e){}return{status:r.status,j};
+}
+async function enablePush(){
+  if(!SY.code)return toast('Bitte zuerst „Gemeinsam nutzen“ einrichten');
+  if(!pushSupported())return toast('Dieses Gerät oder dieser Browser unterstützt keine Mitteilungen');
+  try{
+    const perm=await Notification.requestPermission();
+    if(perm!=='granted')return toast('Mitteilungen wurden nicht erlaubt');
+    const reg=await navigator.serviceWorker.register('sw.js');await navigator.serviceWorker.ready;
+    const k=await pushApi('GET',null,'?vapid=1');
+    if(k.status===500&&k.j.error==='nokv')return toast('Der Online-Speicher ist bei Cloudflare noch nicht verbunden.');
+    if(k.status!==200||!k.j.pub)throw 0;
+    let sub=await reg.pushManager.getSubscription();
+    if(sub)await sub.unsubscribe();
+    sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64uToBytes(k.j.pub)});
+    const tz=Intl.DateTimeFormat().resolvedOptions().timeZone||'Europe/Berlin';
+    const r=await pushApi('POST',{code:SY.code,sub:sub.toJSON(),origin:location.origin,tz});
+    if(r.status!==200)throw 0;
+    PU.id=r.j.id;savePU();render();toast('Erinnerungen eingeschaltet 🔔');
+  }catch(e){toast('Einschalten hat nicht geklappt – bitte später noch einmal versuchen')}
+}
+async function testPush(){
+  try{const r=await pushApi('POST',{test:PU.id});
+    if(r.status===404){PU.id=null;savePU();render();return toast('Gerät nicht mehr angemeldet – bitte neu einschalten')}
+    toast(r.status===200?'Testmitteilung ist unterwegs …':'Test hat nicht geklappt');
+  }catch(e){toast('Keine Verbindung zum Server')}
+}
+async function disablePush(quiet){
+  try{
+    if(PU.id)await pushApi('DELETE',{id:PU.id});
+    const reg=await navigator.serviceWorker.getRegistration();const sub=reg&&await reg.pushManager.getSubscription();if(sub)await sub.unsubscribe();
+  }catch(e){}
+  PU.id=null;savePU();if(!quiet){render();toast('Erinnerungen ausgeschaltet')}
+}
+function pushCard(){
+  let h=`<div class="card"><h3>🔔 Erinnerungen</h3>`;
+  const n=S.tasks.filter(t=>t.fixed&&t.remind&&!t.paused).length;
+  if(!SY.code)h+=`<p class="meta" style="margin-top:0">Erinnerungen funktionieren über den gemeinsamen Speicher. Richte dafür oben zuerst „Gemeinsam nutzen“ ein – auch wenn du die App allein nutzt.</p>`;
+  else if(!pushSupported())h+=`<p class="meta" style="margin-top:0">Dieses Gerät kann keine Mitteilungen von Web-Apps empfangen. Auf dem iPhone geht es nur, wenn die App auf dem Home-Bildschirm liegt.</p>`;
+  else if(PU.id&&Notification.permission==='granted')h+=`<p class="meta" style="margin-top:0"><span class="ok">✓ Auf diesem Gerät eingeschaltet</span> · ${n} Aufgabe${n===1?'':'n'} mit Erinnerung</p>
+    <div class="row"><button class="btn small ghost" onclick="testPush()">Test senden</button><button class="btn small danger" onclick="disablePush()">Ausschalten</button></div>`;
+  else h+=`<p class="meta" style="margin-top:0">Bei festen Terminen (📌) kannst du eine Uhrzeit einstellen. Ist die Aufgabe bis dahin nicht abgehakt, kommt eine Mitteilung – auch wenn die App geschlossen ist.</p>
+    <button class="btn small" onclick="enablePush()">Auf diesem Gerät einschalten</button>`;
+  return h+`</div>`;
 }
 function copyCode(){
   const done=()=>toast('Code kopiert');
@@ -499,7 +556,7 @@ function toggle(itemId){
 
 /* ===== Anzeige ===== */
 function setTitle(a,b){document.getElementById('title').textContent=a;document.getElementById('sub').textContent=b||''}
-function go(tab){UI.tab=tab;UI.room=null;UI.q='';UI.preview=false;render();window.scrollTo(0,0)}
+function go(tab){UI.tab=tab;UI.room=null;UI.q='';UI.preview=false;UI.wantScroll=true;window.scrollTo(0,0);render()}
 function render(){
   ['week','rooms','set'].forEach(t=>document.getElementById('t-'+t).classList.toggle('on',UI.tab===t));
   if(UI.tab==='week')UI.preview?renderPreview():renderWeek();
@@ -555,7 +612,7 @@ function renderWeek(){
       const msg=done===items.length?'Alles erledigt – du bist spitze! 🏆':pct===0?'Los geht’s! 💪':pct<50?'Guter Anfang! 🌱':pct<80?'Läuft bei dir! 🚀':'Fast geschafft! 🔥';
       h+=`<div class="card hero"><div class="msg">${msg}</div><div class="meta">${done} von ${items.length} erledigt · noch ca. ${mTot-mDone} Min</div><div class="prog"><div style="width:${pct}%"><span class="run">${done===items.length?'🎉':'🧹'}</span></div></div></div>`;
       const v=S.settings.view;
-      h+=`<div class="seg"><button class="${v==='rooms'?'on':''}" onclick="S.settings.view='rooms';save();render()">Nach Räumen</button><button class="${v==='days'?'on':''}" onclick="S.settings.view='days';save();render()">Nach Tagen</button></div>`;
+      h+=`<div class="seg"><button class="${v==='rooms'?'on':''}" onclick="S.settings.view='rooms';save();render()">Nach Räumen</button><button class="${v==='days'?'on':''}" onclick="S.settings.view='days';UI.wantScroll=true;save();render()">Nach Tagen</button></div>`;
       const sortIt=(a,b)=>a.day-b.day||byName(taskById(a.taskId),taskById(b.taskId));
       if(v==='rooms'){
         const ex=extrasFor(wk);
@@ -577,7 +634,7 @@ function renderWeek(){
           const exd=ex.filter(e=>e.day===d).sort((a,b)=>byName(a.t,b.t));
           if(!its.length&&!exd.length)continue;
           const all=its.length&&its.every(i=>i.done),n=its.filter(i=>i.done).length,mins=its.reduce((a,i)=>a+taskById(i.taskId).minutes,0);
-          h+=`<div class="card room" style="--rc:${DAYC[d]}"><h2><span class="bub">${DAYN[d]}</span>${DAYL[d]} <span class="meta" style="font-weight:400">${fmt(key(addDays(mon,d)))} · ${mins} Min</span>${all?'<span class="smile">😊</span>':its.length?`<span class="cnt">${n}/${its.length}</span>`:''}</h2>${its.map(i=>taskRow(i,'days',mon)).join('')}`;
+          h+=`<div class="card room" id="day-${d}" style="--rc:${DAYC[d]}"><h2><span class="bub">${DAYN[d]}</span>${DAYL[d]} <span class="meta" style="font-weight:400">${fmt(key(addDays(mon,d)))} · ${mins} Min</span>${all?'<span class="smile">😊</span>':its.length?`<span class="cnt">${n}/${its.length}</span>`:''}</h2>${its.map(i=>taskRow(i,'days',mon)).join('')}`;
           if(exd.length){const op=UI.openEx&&UI.openEx[d];
             h+=`<button class="exbtn" onclick="UI.openEx=UI.openEx||{};UI.openEx[${d}]=!UI.openEx[${d}];render()"><span>${op?'▾':'▸'}</span> Auch fällig (${exd.length}) · passt nicht mehr ins Zeitfenster</button>`;
             if(op)h+=`<p class="meta" style="margin:2px 0 4px">Wenn du Zeit hast, mach sie zusätzlich und hake sie ab – sonst kommen sie nächste Woche dran.</p>${exd.map(e=>extraRow(e.t,d,mon)).join('')}`;}
@@ -590,6 +647,15 @@ function renderWeek(){
   h+=`<button class="btn" onclick="UI.preview=true;UI.pvN=4;render();window.scrollTo(0,0)">🔭 Vorschau auf die nächsten Wochen</button>`;
   h+=`<button class="btn ghost" onclick="replan()">Woche neu planen</button>`;
   document.getElementById('app').innerHTML=h;
+  if(UI.wantScroll){UI.wantScroll=false;if(S.settings.view==='days'&&!p.vacation)scrollToToday(mon)}
+}
+/* In der Tagesansicht zum heutigen Tag springen (oder zum nächsten Tag mit Aufgaben) */
+function scrollToToday(mon){
+  const tIdx=Math.round((today()-mon)/864e5);let el=null;
+  for(let d=Math.max(0,tIdx);d<7&&!el;d++)el=document.getElementById('day-'+d);
+  if(!el||tIdx<=0&&el.id==='day-0')return;
+  const head=document.querySelector('header').offsetHeight;
+  requestAnimationFrame(()=>window.scrollTo({top:el.getBoundingClientRect().top+window.scrollY-head-12,behavior:'smooth'}));
 }
 /* Vorschau: rechnet auf einer Kopie, ändert nichts an den echten Daten */
 function simulate(n){
@@ -750,7 +816,7 @@ function allGroups(){const g=new Set(Object.keys(S.groups));S.tasks.forEach(t=>t
 function renderSettings(){
   setTitle('Einstellungen','');
   const st=S.settings;
-  let h=syncCard()+`<div class="card"><h3>Zeit pro Arbeitstag</h3><div class="row" style="align-items:center"><input type="number" min="5" step="5" value="${st.dailyMinutes}" onchange="S.settings.dailyMinutes=Math.max(5,+this.value||30);replanCurrent();toast('Gespeichert')"><span>Minuten</span></div>
+  let h=syncCard()+pushCard()+`<div class="card"><h3>Zeit pro Arbeitstag</h3><div class="row" style="align-items:center"><input type="number" min="5" step="5" value="${st.dailyMinutes}" onchange="S.settings.dailyMinutes=Math.max(5,+this.value||30);replanCurrent();toast('Gespeichert')"><span>Minuten</span></div>
   <h3 style="margin-top:14px">Arbeitstage</h3><div class="chips">${DAYN.map((d,i)=>`<button class="chip ${st.workdays.includes(i)?'on':''}" onclick="toggleDay(${i})">${d}</button>`).join('')}</div>
   <p class="meta">Pro Woche stehen ca. ${st.dailyMinutes*st.workdays.length} Minuten zur Verfügung. Was nicht passt, rutscht in die nächste Woche.</p></div>`;
   h+=`<div class="card"><h3>Höchstens pro Tag / Woche</h3><p class="meta" style="margin-top:0">Gilt für Aufgaben mit derselben Gruppe. Leer = keine Grenze.</p><div class="grp head"><span>Gruppe</span><span>pro Tag</span><span>pro Woche</span></div>`;
@@ -819,11 +885,15 @@ function repeatFields(t){
       <option value="${curW}" ${!t.fixed||t.fixed.anchor===curW?'selected':''}>diese Woche</option>
       <option value="${nextW}" ${t.fixed&&t.fixed.anchor===nextW?'selected':''}>nächste Woche</option>
       ${t.fixed&&t.fixed.anchor!==curW&&t.fixed.anchor!==nextW?`<option value="${t.fixed.anchor}" selected>wie bisher</option>`:''}</select></div>
-    <p class="meta">Steht genau an diesem Tag in der Liste – auch am Wochenende und im Urlaub. Bist du verreist, kannst du die Aufgabe pausieren.</p></div>`;
+    <p class="meta">Steht genau an diesem Tag in der Liste – auch am Wochenende und im Urlaub. Bist du verreist, kannst du die Aufgabe pausieren.</p></div>
+  <div id="rep-rem" class="${mode==='0'?'hidden':''}"><label class="f">🔔 Erinnerung, falls noch nicht erledigt (optional)</label>
+    <div class="row" style="align-items:center"><input type="time" name="rem" value="${t.remind||''}"><button type="button" class="btn small ghost" style="margin:0;flex:.6" onclick="this.form.rem.value=''">Keine</button></div>
+    <p class="meta">Ist die Aufgabe bis zu dieser Uhrzeit nicht abgehakt, kommt eine Mitteilung aufs Handy. Einschalten unter Einstellungen → Erinnerungen.</p></div>`;
 }
 function setRepMode(m){
   ['0','w','d'].forEach(k=>{document.getElementById('m-'+k).classList.toggle('on',k===m);document.getElementById('rep-'+k).classList.toggle('hidden',k!==m)});
   document.querySelector('#tf [name=fixedon]').value=m;
+  document.getElementById('rep-rem').classList.toggle('hidden',m==='0');
 }
 function groupField(v){return `<label class="f">Gruppe (optional, z. B. Fenster, Schränke)</label><input type="text" name="grp" list="grplist" value="${esc(v)}"><datalist id="grplist">${allGroups().map(g=>`<option value="${esc(g)}">`).join('')}</datalist>`}
 function roomSelect(sel){return `<label class="f">Raum</label><select name="room">${S.rooms.map(r=>`<option value="${r.id}" ${r.id===sel?'selected':''}>${r.emoji} ${esc(r.name)}</option>`).join('')}</select>`}
@@ -851,7 +921,7 @@ function saveTask(id){
     const every=Math.max(1,Math.min(365,parseInt(f.fde.value)||1));
     const anchor=f.fda.value||key(today());
     const t=id?taskById(id):{id:uid(),roomId,lastDone:null,paused:false};
-    Object.assign(t,{name,minutes:min,group,roomId,fixed:{mode:'d',every,anchor,days:[]},intervalDays:every});
+    Object.assign(t,{name,minutes:min,group,roomId,fixed:{mode:'d',every,anchor,days:[]},intervalDays:every,remind:f.rem.value||''});
     if(id)t.paused=!!(f.paused&&f.paused.checked);
     t.lastDone=last||t.lastDone||null;
     let from=today();if(t.lastDone&&addDays(parse(t.lastDone),1)>from)from=addDays(parse(t.lastDone),1);
@@ -865,7 +935,7 @@ function saveTask(id){
     const every=Math.max(1,Math.min(8,parseInt(f.fxe.value)||1));
     const fixed={days,every,anchor:every>1?f.fxa.value:key(monday(today()))};
     const t=id?taskById(id):{id:uid(),roomId,lastDone:null,paused:false};
-    Object.assign(t,{name,minutes:min,group,roomId,fixed,intervalDays:Math.max(1,Math.round(7*every/days.length))});
+    Object.assign(t,{name,minutes:min,group,roomId,fixed,intervalDays:Math.max(1,Math.round(7*every/days.length)),remind:f.rem.value||''});
     if(id)t.paused=!!(f.paused&&f.paused.checked);
     t.lastDone=last||t.lastDone||null;
     t.nextDue=key(nextFixed(t,last?addDays(parse(last),1):today()));
@@ -874,7 +944,7 @@ function saveTask(id){
   }
   if(id){
     const t=taskById(id),ivCh=t.intervalDays!==iv,lastCh=(t.lastDone||null)!==last;
-    const wasFixed=!!t.fixed;delete t.fixed;
+    const wasFixed=!!t.fixed;delete t.fixed;delete t.remind;
     Object.assign(t,{name,minutes:min,group,roomId,intervalDays:iv,paused:!!(f.paused&&f.paused.checked)});
     if(wasFixed&&!lastCh)t.nextDue=t.lastDone?key(addDays(parse(t.lastDone),iv)):key(today());
     if(lastCh){t.lastDone=last;t.nextDue=last?key(addDays(parse(last),iv)):key(addDays(today(),Math.floor(Math.random()*iv)))}
@@ -930,11 +1000,12 @@ function toast(m,action){const t=document.getElementById('toast');t.textContent=
   t.onclick=action?()=>{t.classList.add('hidden');t.onclick=null;action()}:null;t.style.cursor=action?'pointer':'';
   clearTimeout(toast.t);toast.t=setTimeout(()=>{t.classList.add('hidden');t.onclick=null},action?5000:1800)}
 // Neue Woche erkennen, wenn die App lange offen bleibt
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){render();syncNow()}});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(UI.tab==='week')UI.wantScroll=true;render();syncNow()}});
 setInterval(()=>{if(!document.hidden)syncNow()},60000);
 window.addEventListener('online',()=>syncNow());
 
-loadSync();load();takeSnap();save();render();syncNow();
+loadSync();load();takeSnap();save();UI.wantScroll=true;render();syncNow();
+if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
 </html>
