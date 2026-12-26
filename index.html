@@ -268,7 +268,54 @@ function mergeState(L,R){
 const SYNC_KEY='haushalt-sync';
 const SY={code:null,rev:0,last:null,err:null,busy:false};
 function loadSync(){try{Object.assign(SY,JSON.parse(localStorage.getItem(SYNC_KEY)||'{}'))}catch(e){}}
-function saveSync(){try{localStorage.setItem(SYNC_KEY,JSON.stringify({code:SY.code,rev:SY.rev,last:SY.last}))}catch(e){}}
+function saveSync(){try{localStorage.setItem(SYNC_KEY,JSON.stringify({code:SY.code,rev:SY.rev,last:SY.last}))}catch(e){}backupCode(SY.code)}
+
+/* ===== Haushaltscode doppelt absichern (falls das Handy den App-Speicher leert) ===== */
+function idb(fn){return new Promise(res=>{try{const r=indexedDB.open('haushalt',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('kv');
+  r.onsuccess=()=>{try{const tx=r.result.transaction('kv','readwrite');const q=fn(tx.objectStore('kv'));
+    tx.oncomplete=()=>res(q&&q.result);tx.onerror=()=>res(null)}catch(e){res(null)}};
+  r.onerror=()=>res(null)}catch(e){res(null)}})}
+function backupCode(code){
+  try{document.cookie=code?`hh_code=${code}; max-age=315360000; path=/; SameSite=Lax${location.protocol==='https:'?'; Secure':''}`:'hh_code=; max-age=0; path=/'}catch(e){}
+  idb(s=>code?s.put(code,'code'):s.delete('code'));
+}
+async function findBackupCode(){
+  const m=document.cookie.match(/(?:^|; )hh_code=([a-z0-9-]+)/);if(m)return m[1];
+  const c=await idb(s=>s.get('code'));return typeof c==='string'?c:null;
+}
+/* Wenn der Code verloren ging, aber noch eine Sicherung existiert: still wieder verbinden */
+async function autoRejoin(){
+  if(SY.code)return;
+  const code=await findBackupCode();if(!code)return;
+  try{
+    const g=await api('GET',null,code);if(g.status!==200)return;
+    const view=S.settings.view;S=g.j.data;S.settings=S.settings||{};S.settings.view=view;S.settings.hintSeen=true;
+    migrate();takeSnap();saveLocal();
+    Object.assign(SY,{code,rev:g.j.rev,last:Date.now(),err:null});saveSync();render();toast('Wieder mit dem gemeinsamen Haushalt verbunden ✓');
+  }catch(e){}
+}
+/* Beitritts-Link: …/#code=sonne-katze-tulpe-1234 */
+async function joinFromLink(){
+  const m=location.hash.match(/code=([a-z0-9-]{10,64})/);if(!m)return false;
+  history.replaceState(null,'',location.pathname+location.search);
+  const code=m[1];if(code===SY.code){toast('Schon verbunden ✓');return true}
+  if(SY.code&&!confirm('Dieses Gerät ist schon mit einem anderen Haushalt verbunden. Zum Haushalt aus dem Link wechseln?'))return true;
+  try{
+    const g=await api('GET',null,code);
+    if(g.status!==200){toast('Der Code im Link wurde nicht gefunden');return true}
+    const view=S.settings.view;S=g.j.data;S.settings=S.settings||{};S.settings.view=view;S.settings.hintSeen=true;
+    migrate();takeSnap();saveLocal();
+    Object.assign(SY,{code,rev:g.j.rev,last:Date.now(),err:null});saveSync();go('week');toast('Verbunden ✓');
+  }catch(e){toast('Keine Verbindung zum Server')}
+  return true;
+}
+function shareLink(){
+  const url=location.origin+location.pathname+'#code='+SY.code;
+  if(navigator.share)navigator.share({title:'Haushalt',text:'Mit diesem Link kommst du in unseren gemeinsamen Haushalt:',url}).catch(()=>{});
+  else if(navigator.clipboard)navigator.clipboard.writeText(url).then(()=>toast('Link kopiert'),()=>prompt('Link zum Kopieren:',url));
+  else prompt('Link zum Kopieren:',url);
+}
 function shared(){const c=JSON.parse(JSON.stringify(S));delete c.settings.view;delete c.settings.hintSeen;return c}
 function canon(x){
   if(Array.isArray(x)){const a=x.map(canon);return a.length&&a.every(e=>e&&e.id!=null)?a.sort((p,q)=>String(p.id).localeCompare(String(q.id))):a}
@@ -416,7 +463,9 @@ function syncCard(){
   const st=SY.err?`<span class="late">${esc(SY.err)}</span>`:t?`<span class="ok">✓ abgeglichen um ${pad(t.getHours())}:${pad(t.getMinutes())} Uhr</span>`:'';
   return `<div class="card"><h3>👨‍👩‍👧 Gemeinsam nutzen</h3><p class="meta" style="margin-top:0">Haushaltscode – auf anderen Geräten unter „Code eingeben“ eintragen:</p>
   <div class="hcode">${esc(SY.code)}</div><p class="meta">${st}</p>
-  <div class="row"><button class="btn small" onclick="copyCode()">Code kopieren</button><button class="btn small ghost" onclick="syncNow(true)">Jetzt abgleichen</button></div>
+  <div class="row"><button class="btn small" onclick="copyCode()">Code kopieren</button><button class="btn small" onclick="shareLink()">Link teilen</button></div>
+  <p class="meta" style="margin-top:0">Mit dem Link tritt ein anderes Gerät mit einem Tipp bei – praktisch auch, falls ein Handy die Verbindung verliert.</p>
+  <button class="btn small ghost" onclick="syncNow(true)">Jetzt abgleichen</button>
   <button class="btn small danger" onclick="leaveSync()">Verbindung trennen</button></div>`;
 }
 
@@ -1004,7 +1053,9 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(UI.tab
 setInterval(()=>{if(!document.hidden)syncNow()},60000);
 window.addEventListener('online',()=>syncNow());
 
-loadSync();load();takeSnap();save();UI.wantScroll=true;render();syncNow();
+loadSync();load();takeSnap();save();UI.wantScroll=true;render();
+try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
+(async()=>{if(!(await joinFromLink()))await autoRejoin();if(SY.code)backupCode(SY.code);syncNow()})();
 if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
